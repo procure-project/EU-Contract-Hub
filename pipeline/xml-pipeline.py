@@ -149,10 +149,21 @@ def fetch_p_text(p_dictionary):
             return p_text[2:]
 
 
+def is_empty_element(v):
+    """An XML element with attributes but no text, e.g. <cbc:Description languageID="DEU"/>,
+    which xmltodict turns into {"@languageID": "DEU"}. Indexed as an object it clashes with
+    the text mapping of the same field and OpenSearch rejects the whole notice."""
+    return isinstance(v, dict) and bool(v) and all(key.startswith('@') for key in v)
+
+
 def modify_txt_fields(dictionary):
     if isinstance(dictionary, dict):
         for k, v in dictionary.items():
-            if isinstance(v, dict):
+            if is_empty_element(v):
+                dictionary[k] = ""
+            elif isinstance(v, list) and v and all(is_empty_element(e) for e in v):
+                dictionary[k] = ""
+            elif isinstance(v, dict):
                 if '#text' in v.keys():
                     #print("before: " + json.dumps(dictionary))
                     # if p_value is not None:
@@ -226,11 +237,23 @@ def generate_log(package,doc_id,index,status,error):
                     }])
 
 def bulk_with_retry(actions, chunk_size, attempts=8):
+    """Bulk-indexes actions. Retries when the request itself fails (e.g. 429). Documents
+    OpenSearch rejects (e.g. mapping conflicts) are returned as (doc_id, reason) instead:
+    resending them cannot succeed, and retrying used to stall a package for hours."""
     for attempt in range(attempts):
         try:
-            helpers.bulk(OS_CLIENT, actions, refresh=False, chunk_size=chunk_size)
+            _, errors = helpers.bulk(OS_CLIENT, actions, refresh=False, chunk_size=chunk_size,
+                                     raise_on_error=False)
             sleep(1)
-            return
+            rejected = []
+            for err in errors:
+                info = next(iter(err.values()), {})
+                if info.get('status') == 429:  # a document-level 429 is transient: retry it all
+                    raise RuntimeError(f"document rejected with 429: {info.get('error')}")
+                reason = info.get('error', {})
+                reason = f"{reason.get('type')}: {reason.get('reason')}" if isinstance(reason, dict) else str(reason)
+                rejected.append((info.get('_id'), reason[:500]))
+            return rejected
         except Exception as bulk_err:
             print(f"Error during bulk indexing (attempt {attempt+1}): {bulk_err}")
             sleep(min(60, 2 * (2 ** attempt)))  # exponential backoff, capped
@@ -239,7 +262,9 @@ def bulk_with_retry(actions, chunk_size, attempts=8):
 
 def ted_xml_upload(package, package_path):
     """Uploads every Contract Award Notice in a package. Raises if any notice
-    fails, so the caller does not mark the package as ingested."""
+    fails to parse or upload, so the caller does not mark the package as ingested.
+    Notices OpenSearch rejects are logged with status 'rejected' in xml-ingestion.csv
+    and do not block the package: re-running would reject them again."""
     logs = []
     BULK_CHUNK = 100  # contracts per bulk request (250 ~ 10 MB tripped the heap limit)
     actions = []  # accumulate bulk actions
@@ -268,7 +293,9 @@ def ted_xml_upload(package, package_path):
                             })
                             # When chunk full, send bulk request
                             if len(actions) >= BULK_CHUNK:
-                                bulk_with_retry(actions, BULK_CHUNK)
+                                for rejected_id, reason in bulk_with_retry(actions, BULK_CHUNK):
+                                    print(f"Rejected by OpenSearch: {rejected_id}: {reason[:200]}")
+                                    logs.append(generate_log(package, rejected_id, None, 'rejected', reason))
                                 actions.clear()
                             logs.append(generate_log(package, doc_id, index, 'success', None))
                             pbar.update(1)
@@ -289,7 +316,9 @@ def ted_xml_upload(package, package_path):
                             pbar.update(1)
     # flush remaining actions after package processed
     if actions:
-        bulk_with_retry(actions, BULK_CHUNK)
+        for rejected_id, reason in bulk_with_retry(actions, BULK_CHUNK):
+            print(f"Rejected by OpenSearch: {rejected_id}: {reason[:200]}")
+            logs.append(generate_log(package, rejected_id, None, 'rejected', reason))
     if logs:
         logs_df = pd.concat(logs, ignore_index=True)
         os.makedirs(os.path.dirname(LOGS_PATH), exist_ok=True)
