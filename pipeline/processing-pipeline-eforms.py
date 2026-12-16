@@ -60,14 +60,18 @@ def get_organization_data(id, all_organizations):
         return {}
 
 
-def extract_contracting_authority(cparty, organizations):
-    cparty_id = cparty.get("cac:PartyIdentification", {}).get("cbc:ID", "-")
+def extract_contracting_authority(contracting_party, organizations):
+    """contracting_party: a cac:ContractingParty. Activity and legal type live on it,
+    not on its inner cac:Party (they used to be read from there, so were always "-")."""
+    party = contracting_party.get("cac:Party", {})
+    cparty_id = party.get("cac:PartyIdentification", {}).get("cbc:ID", "-")
     cparty_data = get_organization_data(cparty_id, organizations)
-    cparty_data["Activity"] = cparty.get("cac:ContractingActivity",{}).get("cbc:ActivityTypeCode","-")
-    cparty_types = cparty.get("cac:ContractingActivity",[])
-    if isinstance(cparty_types, dict):
-        cparty_types = [cparty_types]
-    cparty_data["CA Type"] = [type.get("cbc:PartyTypeCode","-") for type in cparty_types]
+    activities = contracting_party.get("cac:ContractingActivity", [])
+    if isinstance(activities, dict):
+        activities = [activities]
+    activity_codes = [a.get("cbc:ActivityTypeCode", "-") for a in activities if isinstance(a, dict)]
+    cparty_data["Activity"] = activity_codes[0] if len(activity_codes) == 1 else (activity_codes or "-")
+    cparty_data["CA Type"] = proc.eforms_legal_types(contracting_party) or ["-"]
     return cparty_data
 
 
@@ -315,11 +319,11 @@ while True:
             if isinstance(cparties, list):
                 ca_data = []
                 for ca in cparties:
-                    authority = extract_contracting_authority(ca.get("cac:Party", {}), organizations)
+                    authority = extract_contracting_authority(ca, organizations)
                     ca_data.append(authority)
                     ca_type = authority.get("CA Type","")
             else:
-                authority = extract_contracting_authority(cparties.get("cac:Party", {}), organizations)
+                authority = extract_contracting_authority(cparties, organizations)
                 ca_data = authority
                 ca_type = authority.get("CA Type", "")
             if isinstance(ca_data, list) and ca_data:
@@ -369,9 +373,14 @@ while True:
                     value = proc.process_value(value)
                 except ValueError:
                     value = -1
-                proc_route = "Unknown"
-                proc_technique = {"Unknown":True}
-                health_ca_class = "Unknown"
+                # No TED-CSV record (always the case for eForms): derive the same inputs from the notice.
+                buyers = ca_data if isinstance(ca_data, list) else [ca_data]
+                buyer_countries = [b.get("Address", {}).get("Country") for b in buyers if isinstance(b, dict)]
+                lead_types = buyers[0].get("CA Type", []) if buyers and isinstance(buyers[0], dict) else []
+                d = proc.derive_eforms_inputs(hit["_source"], buyer_countries, lead_types)
+                proc_route = proc.calculate_p_route(d["multiple_country"], d["joint_procurement"], d["central_body"], d["ca_type"])
+                proc_technique = proc.calculate_p_technique(d["dynamic_purch"], d["eauction"], d["on_behalf"], d["central_body"], d["fram_agreement"], d["multiple_country"])
+                health_ca_class = proc.calculate_ca_class(ca_name, ca_country, d["central_body"], d["ca_type"], health_cpv)
 
             title_translated = "-"  # No translation for now (too slow)
             description_translated = "-"
