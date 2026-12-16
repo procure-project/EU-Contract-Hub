@@ -4,7 +4,6 @@ import shutil
 import xmltodict
 import json
 import os
-import wget
 import tarfile
 from urllib.error import HTTPError
 import datetime
@@ -40,6 +39,7 @@ OS_CLIENT = OpenSearch(
     ssl_assert_hostname=True,
     ssl_show_warn=False,
     retry_on_timeout=True,
+    retry_on_status=(429, 502, 503, 504),  # 429 = OpenSearch out of heap / overloaded
     max_retries=5,
     timeout=60,
     connection_class=RequestsHttpConnection
@@ -58,6 +58,27 @@ def url_exists(url):
         print(f"Error while checking URL: {e}")
         return False
 
+def with_backoff(fn, *args, attempts=8, **kwargs):
+    """Calls fn, waiting 2, 4, 8 ... 60 s between failures. For OpenSearch calls
+    outside the bulk path, where a single 429 used to stop the whole run."""
+    for attempt in range(attempts):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as e:
+            if attempt == attempts - 1:
+                raise
+            wait = min(60, 2 * (2 ** attempt))
+            print(f"{getattr(fn, '__name__', 'call')} failed ({e}); retrying in {wait}s")
+            sleep(wait)
+
+
+def download(url, path, timeout=60):
+    """Downloads url to path. Unlike wget.download, a stalled connection times out
+    instead of hanging forever. Raises urllib HTTPError (e.g. 404) like before."""
+    with urllib.request.urlopen(url, timeout=timeout) as response, open(path, "wb") as out:
+        shutil.copyfileobj(response, out, length=1024 * 1024)
+
+
 def log_pipeline_status(client, year, ojs=None):
     timestamp = datetime.datetime.now()
     doc_id = f"xml-ingestion-{year}" if ojs is None else f"xml-ingestion-{year}-{ojs}"
@@ -70,7 +91,7 @@ def log_pipeline_status(client, year, ojs=None):
 
     if ojs is not None:
         doc["ojs"] = ojs
-    client.index(index="pipeline_status", id=doc_id, body=doc)
+    with_backoff(client.index, index="pipeline_status", id=doc_id, body=doc)
 
 # Extracts a .tar.gz compressed file and deletes the compressed file
 def extract_file(file_path):
@@ -204,23 +225,23 @@ def generate_log(package,doc_id,index,status,error):
                         'date': dt.now().strftime('%Y-%m-%d %H:%M:%S')
                     }])
 
-def bulk_with_retry(actions, chunk_size):
-    for attempt in range(5):
+def bulk_with_retry(actions, chunk_size, attempts=8):
+    for attempt in range(attempts):
         try:
             helpers.bulk(OS_CLIENT, actions, refresh=False, chunk_size=chunk_size)
             sleep(1)
             return
         except Exception as bulk_err:
             print(f"Error during bulk indexing (attempt {attempt+1}): {bulk_err}")
-            sleep(2 * (2 ** attempt))  # exponential backoff
-    raise RuntimeError(f"Bulk indexing failed after 5 attempts ({len(actions)} docs)")
+            sleep(min(60, 2 * (2 ** attempt)))  # exponential backoff, capped
+    raise RuntimeError(f"Bulk indexing failed after {attempts} attempts ({len(actions)} docs)")
 
 
 def ted_xml_upload(package, package_path):
     """Uploads every Contract Award Notice in a package. Raises if any notice
     fails, so the caller does not mark the package as ingested."""
     logs = []
-    BULK_CHUNK = 250  # contracts per bulk request
+    BULK_CHUNK = 100  # contracts per bulk request (250 ~ 10 MB tripped the heap limit)
     actions = []  # accumulate bulk actions
     for root, _, files in os.walk(package_path):
         xml_files = [xml_file for xml_file in files if xml_file.endswith(".xml")]
@@ -282,7 +303,7 @@ def ted_xml_upload(package, package_path):
 
 def ted_xml_ingestion(year):
     doc_id_year = f"xml-ingestion-{year}"
-    if OS_CLIENT.exists(index="pipeline_status", id=doc_id_year):
+    if with_backoff(OS_CLIENT.exists, index="pipeline_status", id=doc_id_year):
         print(f"Year {year} already marked as completed. Skipping.")
         return
 
@@ -290,7 +311,7 @@ def ted_xml_ingestion(year):
 
     while True:
         doc_id_ojs = f"xml-ingestion-{year}-{ojs}"
-        if OS_CLIENT.exists(index="pipeline_status", id=doc_id_ojs):
+        if with_backoff(OS_CLIENT.exists, index="pipeline_status", id=doc_id_ojs):
             print(f"OJS {year}-{ojs} already ingested. Skipping.")
             ojs += 1
             continue
@@ -300,7 +321,7 @@ def ted_xml_ingestion(year):
         try:
             # If ojs not on os_ojs:
             print(f"Downloading {download_url}")
-            wget.download(download_url, out=save_path)
+            download(download_url, save_path)
             print("")
             extract_file(save_path)
             ted_xml_upload(package, save_path[:-7])
@@ -309,7 +330,7 @@ def ted_xml_ingestion(year):
         # else:
         # print (f"OJS: {year}{str(ojs).zfill(5) already in OpenSearch")
         except HTTPError as e:
-            if e.code == 404:
+            if e.code in (404, 400):  # 404 = not published yet; 400 = invalid number. Either way, stop this year
                 print(f"HTTP Error 404: {package} not Found - . Exiting loop.")
                 # Check if next year's OJS 1 package exists online
                 next_year = year + 1

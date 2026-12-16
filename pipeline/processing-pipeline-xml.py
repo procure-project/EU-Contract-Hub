@@ -201,6 +201,10 @@ client = OpenSearch(
     verify_certs=False,
     ssl_assert_hostname=True,
     ssl_show_warn=False,
+    timeout=60,
+    max_retries=5,
+    retry_on_timeout=True,
+    retry_on_status=(429, 502, 503, 504),  # 429 = OpenSearch out of heap / overloaded
 )
 index = "procure_v5"
 scroll_size = 1000
