@@ -140,6 +140,25 @@ def rule_classify(name, keywords):
     else:
         return False
     
+# ca_keywords.json is keyed by country name; notices carry ISO codes
+# (2 letters in legacy TED XML, 3 letters in eForms).
+COUNTRY_NAMES = {
+    "AT": "Austria", "AUT": "Austria", "BE": "Belgium", "BEL": "Belgium", "BG": "Bulgaria", "BGR": "Bulgaria",
+    "HR": "Croatia", "HRV": "Croatia", "CY": "Cyprus", "CYP": "Cyprus", "CZ": "Czech Republic", "CZE": "Czech Republic",
+    "DK": "Denmark", "DNK": "Denmark", "EE": "Estonia", "EST": "Estonia", "FI": "Finland", "FIN": "Finland",
+    "FR": "France", "FRA": "France", "DE": "Germany", "DEU": "Germany", "GR": "Greece", "EL": "Greece", "GRC": "Greece",
+    "HU": "Hungary", "HUN": "Hungary", "IE": "Ireland", "IRL": "Ireland", "IT": "Italy", "ITA": "Italy",
+    "LV": "Latvia", "LVA": "Latvia", "LT": "Lithuania", "LTU": "Lithuania", "LU": "Luxembourg", "LUX": "Luxembourg",
+    "MT": "Malta", "MLT": "Malta", "NL": "Netherlands", "NLD": "Netherlands", "PL": "Poland", "POL": "Poland",
+    "PT": "Portugal", "PRT": "Portugal", "RO": "Romania", "ROU": "Romania", "SK": "Slovakia", "SVK": "Slovakia",
+    "SI": "Slovenia", "SVN": "Slovenia", "ES": "Spain", "ESP": "Spain", "SE": "Sweden", "SWE": "Sweden",
+}
+
+def country_name(country):
+    if not isinstance(country, str):
+        return country
+    return COUNTRY_NAMES.get(country.strip().upper(), country)
+
 def calculate_ca_class(name, country, central_body, ca_type, health_cpv):
     if central_body:
         if ca_type == "1":
@@ -150,10 +169,13 @@ def calculate_ca_class(name, country, central_body, ca_type, health_cpv):
             return 'Central Public Purchasing Bodies'
     else:
         if health_cpv:
+            # `if(name, keywords):` was a tuple, always true: every healthcare buyer became
+            # 'University Hospital'. The lookup also used ISO codes against country-name keys.
+            country = country_name(country)
             hospital_keywords = ca_keywords['whitelist_hospital'].get(country, [])
-            if(name, hospital_keywords):
+            if rule_classify(name, hospital_keywords):
                 university_hospital_keywords = ca_keywords['whitelist_university_hospital'].get(country, [])
-                if(name, university_hospital_keywords):
+                if rule_classify(name, university_hospital_keywords):
                     return 'University Hospital'
                 else:
                     return 'Hospital'
@@ -162,4 +184,85 @@ def calculate_ca_class(name, country, central_body, ca_type, health_cpv):
         else:
             return 'Non-Healthcare Direct Procurer'
 
+
+# ---------------------------------------------------------------------------
+# eForms equivalents of the TED-CSV inputs (the CSV does not exist for eForms
+# notices, so route / technique / authority class used to be "Unknown").
+# Values arrive flattened (ingestion drops listName), but the code lists below
+# do not overlap, so plain values are enough.
+# ---------------------------------------------------------------------------
+
+# eForms buyer-legal-type -> TED-CSV CAE_TYPE as used by calculate_p_route /
+# calculate_ca_class ("1" ministry, "N" national agency, "3" regional/local
+# authority, "R" regional/local agency, "5" EU institution, "6" body governed by
+# public law, "8" other, "Z" not specified).
+EFORMS_LEGAL_TYPE_TO_CAE = {
+    "cga": "1",
+    "body-pl-cga": "N", "pub-undert-cga": "N", "org-sub-cga": "N",
+    "ra": "3", "la": "3",
+    "body-pl-ra": "R", "body-pl-la": "R", "pub-undert-ra": "R", "pub-undert-la": "R",
+    "org-sub-ra": "R", "org-sub-la": "R", "rl-aut": "R",
+    "eu-ins-bod-ag": "5", "eu-int-org": "5", "int-org": "5",
+    "body-pl": "6", "pub-undert": "6", "org-sub": "6",
+    "spec-rights-entity": "8", "grp-p-aut": "8", "def-cont": "8",
+}
+FRAMEWORK_CODES = {"fa-wo-rc", "fa-w-rc", "fa-mix"}
+DPS_CODES = {"dps-list", "dps-nlist"}
+
+def _as_list(x):
+    return x if isinstance(x, list) else ([] if x is None else [x])
+
+def _find_all(o, key):
+    """Every value stored under `key`, at any depth of a parsed notice."""
+    out = []
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k == key:
+                out.extend(_as_list(v))
+            out.extend(_find_all(v, key))
+    elif isinstance(o, list):
+        for v in o:
+            out.extend(_find_all(v, key))
+    return out
+
+def _is_true(v):
+    return str(v).strip().lower() == "true"
+
+def eforms_legal_types(contracting_party):
+    """buyer-legal-type codes of one cac:ContractingParty."""
+    codes = []
+    for t in _as_list(contracting_party.get("cac:ContractingPartyType")):
+        code = t.get("cbc:PartyTypeCode") if isinstance(t, dict) else None
+        if isinstance(code, dict):
+            code = code.get("#text")
+        if code in EFORMS_LEGAL_TYPE_TO_CAE:
+            codes.append(code)
+    return codes
+
+def eforms_cae_type(legal_types):
+    for code in legal_types:
+        if code in EFORMS_LEGAL_TYPE_TO_CAE:
+            return EFORMS_LEGAL_TYPE_TO_CAE[code]
+    return "Z"
+
+def derive_eforms_inputs(notice, buyer_countries, lead_legal_types):
+    """Returns the inputs the TED-CSV used to provide, derived from an eForms notice.
+    notice: the ingested ContractAwardNotice; buyer_countries: country codes of all buyers;
+    lead_legal_types: buyer-legal-type codes of the first buyer."""
+    parties = _as_list(notice.get("cac:ContractingParty"))
+    central_body = any(_is_true(v) for key in ("efbc:AwardingCPBIndicator", "efbc:AcquiringCPBIndicator")
+                       for v in _find_all(notice, key))
+    joint_procurement = len(parties) > 1
+    systems = {str(v) for v in _find_all(notice, "cbc:ContractingSystemTypeCode")}
+    countries = {c for c in buyer_countries if isinstance(c, str) and c not in ("", "-")}
+    return {
+        "multiple_country": len(countries) > 1,
+        "joint_procurement": joint_procurement,
+        "central_body": central_body,
+        "on_behalf": central_body or joint_procurement,
+        "dynamic_purch": bool(systems & DPS_CODES),
+        "fram_agreement": bool(systems & FRAMEWORK_CODES),
+        "eauction": any(_is_true(v) for v in _find_all(notice, "cbc:AuctionConstraintIndicator")),
+        "ca_type": eforms_cae_type(lead_legal_types),
+    }
 
