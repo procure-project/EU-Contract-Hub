@@ -50,6 +50,8 @@ fi
 mkdir -p "$OUT_DIR"
 for tenant in $TENANTS; do
     name="$tenant"; [[ "$tenant" == "__user__" ]] && name="private_${OPENSEARCH_USERNAME}"
+    # Global tenant = no tenant header (default_tenant is ""); sending "global" gets a 403.
+    header_value="$tenant"; [[ "$tenant" == "global" ]] && header_value=""
     out="$OUT_DIR/$name.ndjson"
     echo "Exporting tenant '$tenant' -> $out"
 
@@ -60,7 +62,7 @@ for tenant in $TENANTS; do
         code=$(curl -sk -u "$AUTH" -o "$out.part" -w '%{http_code}' \
             -X POST "$DASHBOARDS_URL/api/saved_objects/_export" \
             -H "osd-xsrf: true" -H "Content-Type: application/json" \
-            -H "securitytenant: $tenant" \
+            ${header_value:+-H "securitytenant: $header_value"} \
             -d "{\"type\":[\"$type\"],\"includeReferencesDeep\":true,\"excludeExportDetails\":true}")
         if [[ "$code" == "200" ]]; then
             cat "$out.part" >> "$out.tmp"; echo >> "$out.tmp"
@@ -93,6 +95,31 @@ print("  " + (", ".join(f"{n} {t}" for t, n in sorted(counts.items())) or "nothi
 PY
     rm -f "$out.tmp"
     [[ -s "$out" ]] || rm -f "$out"
+done
+
+# Raw safety-net copy of every .kibana* index. Other users' private tenants
+# (e.g. demoread) cannot be exported through the API above, only read this way.
+# Restore by bulk-indexing a file back into the index named in its first line.
+echo "Raw backup of .kibana* indices -> $OUT_DIR/raw/"
+mkdir -p "$OUT_DIR/raw"
+for idx in $(curl -sk -u "$AUTH" "$OPENSEARCH_URL/_cat/indices/.kibana*?h=index" | sort); do
+    curl -sk -u "$AUTH" -H "Content-Type: application/json" \
+        "$OPENSEARCH_URL/$idx/_search?size=10000" -d '{"query":{"match_all":{}},"sort":["_doc"]}' \
+    | python3 -c '
+import json, sys
+idx = sys.argv[1]
+hits = json.load(sys.stdin).get("hits", {}).get("hits", [])
+# Skip indices holding only UI preferences (config): nothing to restore, and
+# personal tenant names should not end up in this public repo.
+if all(h["_source"].get("type") == "config" for h in hits):
+    print(f"  {idx}: only config, skipped")
+    sys.exit(0)
+with open(sys.argv[2], "w") as f:
+    for h in sorted(hits, key=lambda h: h["_id"]):
+        f.write(json.dumps({"index": {"_index": idx, "_id": h["_id"]}}) + "\n")
+        f.write(json.dumps(h["_source"], sort_keys=True, ensure_ascii=False) + "\n")
+print(f"  {idx}: {len(hits)} objects")
+' "$idx" "$OUT_DIR/raw/${idx#.}.ndjson"
 done
 
 echo "Done. Review and commit:  git add dashboards && git commit -m 'Export dashboards'"
