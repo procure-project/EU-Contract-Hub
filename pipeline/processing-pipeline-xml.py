@@ -54,9 +54,16 @@ def extract_lots(can):
         for ac in ac_list:
             if ac:
                 try:
-                    #PRICE CRITERIA
-                    ac_price = ac.get("AC_PRICE", {})
-                    criteria = criteria + [{"Type": "Price", "Weight": proc.parse_weight(ac_price.get("AC_WEIGHTING", 0))}]
+                    # PRICE CRITERION. An empty <AC_PRICE/> (None) means price is the only
+                    # criterion (lowest price). No AC_PRICE at all means no price criterion:
+                    # it used to crash on None and invent a 0-weight Price when absent.
+                    if "AC_PRICE" in ac:
+                        ac_price = ac["AC_PRICE"]
+                        if isinstance(ac_price, dict):
+                            weight = proc.parse_weight(ac_price.get("AC_WEIGHTING", -1))
+                        else:
+                            weight = 1.0
+                        criteria = criteria + [{"Type": "Price", "Weight": weight}]
 
                     # QUALITY CRITERIA(S)
                     ac_quality = ac.get("AC_QUALITY", None)
