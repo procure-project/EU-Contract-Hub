@@ -123,8 +123,8 @@ def extract_lots(lots):
             "Lot Number": lot.get("cbc:ID", "-"),
             "Title": lot_project.get("cbc:Name", "-"),
             "Short Description": lot_project.get("cbc:Description", "-"),
-            "Title (Translated)": "-", #Empty for now, translator later
-            "Short Description (Translated)": "-",
+            "Title (Translation)": "-", #Empty for now, translator later
+            "Short Description (Translation)": "-",
             "Criteria": criteria_list,
             "Main Criterion": proc.get_main_criterion(criteria_list),
             "CPV Codes": lot_project.get("cac:MainCommodityClassification", {}).get("cbc:ItemClassificationCode", -1)

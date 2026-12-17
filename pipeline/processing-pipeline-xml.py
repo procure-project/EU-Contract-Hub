@@ -101,8 +101,8 @@ def extract_lots(can):
             "Lot Number": lot.get("LOT_NO", "-"),
             "Title": lot.get("TITLE", "-"),
             "Short Description": lot.get("SHORT_DESCR", "-"),
-            "Title (Translated)": "-", #Empty for now, translator later
-            "Short Description (Translated)": "-",
+            "Title (Translation)": "-", #Empty for now, translator later
+            "Short Description (Translation)": "-",
             "Criteria": criteria,
             "Main Criterion": proc.get_main_criterion(criteria),
             "CPV Codes": lot.get("CPV_MAIN", {}).get("CPV_CODE", {}).get("@CODE", "-")
