@@ -158,6 +158,9 @@
         "Health Authority Class": {
           "type": "keyword"
         },
+        "Healthcare Authority Class": {
+          "type": "keyword"
+        },
         "Healthcare CPV": {
           "type": "boolean"
         },
