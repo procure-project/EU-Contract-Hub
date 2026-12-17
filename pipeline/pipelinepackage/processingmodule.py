@@ -64,7 +64,9 @@ def parse_weight(weight):
     if isinstance(weight, str):
         weight = weight.replace(",", ".").strip()
 
-        match = re.fullmatch(r"(\d+(?:\.\d+)?)(\D+)", weight.strip()) # We are exactly matching a number, including optional decimal part followed by a non numeric string
+        # A number, optionally followed by a unit ("60", "60 %", "60 pct.", "60 Punkte").
+        # The unit used to be mandatory, so plain "60" (the most common form) became -1.
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(\D*)", weight.strip())
         if match:
             weight = match.group(1)  # Extract the numeric part
         else:
@@ -86,13 +88,26 @@ def parse_weight(weight):
 
 
 def get_main_criterion(criteria):
-    type_weights = defaultdict(float)
-    if not type_weights:
+    """Type (Price / Quality / Cost) with the largest total weight. Weights of -1 mean
+    unknown; if no weight is known, the most frequent type wins. (It used to test the
+    empty dict it had just created, so it always returned "-".)"""
+    if not criteria:
         return "-"
+    type_weights = defaultdict(float)
+    type_counts = defaultdict(int)
     for crit in criteria:
-        type_weights[crit["Type"]] += crit["Weight"]
-    max_type = max(type_weights, key=type_weights.get)
-    return max_type if max_type else "-"
+        crit_type = crit.get("Type")
+        if not crit_type or crit_type == "-":
+            continue
+        type_counts[crit_type] += 1
+        weight = crit.get("Weight", -1)
+        if isinstance(weight, (int, float)) and weight > 0:
+            type_weights[crit_type] += weight
+    if type_weights:
+        return max(type_weights, key=type_weights.get)
+    if type_counts:
+        return max(type_counts, key=type_counts.get)
+    return "-"
 
 
 
